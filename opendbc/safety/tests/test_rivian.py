@@ -70,6 +70,29 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeringSafe
     values = {"ACM_AccelerationRequest": accel}
     return self.packer.make_can_msg_safety("ACM_longitudinalRequest", 0, values)
 
+  def test_epas_rearm_pulse(self):
+    # ndm: car/rivian/carcontroller.py re-arms a dropped EPAS torque overlay with actToi=0 / torque 0 for 3 frames from any
+    # torque, then ramps from 0 at MAX_RATE_UP. None of that may be a violation (lateral.h driver_limit_check lowest_allowed
+    # is -MAX_RATE_UP when val_last > 0, so a drop to 0 is always inside the window).
+    self._reset_speed_measurement(20)
+    for driver_torque in (0, 340, -340):  # 340 = 3.4 Nm, the hard override that trips the EPAS
+      for start in (-400, -250, -3, 0, 3, 250, 400):
+        with self.subTest(start=start, driver_torque=driver_torque):
+          self._rx(self._torque_driver_msg(driver_torque))
+          self._rx(self._torque_driver_msg(driver_torque))
+          self.safety.set_controls_allowed(True)
+          self._set_prev_torque(start)
+          for _ in range(3):
+            self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
+          sign = -1 if driver_torque < 0 else 1  # panda allows torque only toward a pushing driver's direction (driver_limit_check)
+          for t in range(self.MAX_RATE_UP, 40 * self.MAX_RATE_UP, self.MAX_RATE_UP):
+            self.assertTrue(self._tx(self._torque_cmd_msg(sign * t, steer_req=1)), t)
+          # a ramp that does not restart from 0 is still rejected (the controller resets apply_torque_last for this)
+          self._set_prev_torque(0)
+          self.assertFalse(self._tx(self._torque_cmd_msg(start, steer_req=1)) if abs(start) > self.MAX_RATE_UP else False)
+    self._rx(self._torque_driver_msg(0))
+    self._rx(self._torque_driver_msg(0))
+
   def test_wheel_touch(self):
     # For hiding hold wheel alert on engage
     for controls_allowed in (True, False):

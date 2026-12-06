@@ -1,7 +1,7 @@
 from opendbc.car.crc import CRC8J1850
 
 
-def create_lka_steering(packer, frame, acm_lka_hba_cmd, apply_torque, enabled, active, mads):
+def create_lka_steering(packer, frame, acm_lka_hba_cmd, apply_torque, enabled, active, mads, act_toi=None):
   # forward auto high beam and speed limit status and nothing else
   values = {s: acm_lka_hba_cmd[s] for s in (
     "ACM_hbaSysState",
@@ -13,7 +13,8 @@ def create_lka_steering(packer, frame, acm_lka_hba_cmd, apply_torque, enabled, a
   values |= {
     "ACM_lkaHbaCmd_Counter": frame % 15,  # 0-14 counter (15 states), so % 15 is correct despite the 4-bit field
     "ACM_lkaStrToqReq": apply_torque,
-    "ACM_lkaActToi": mads.lat_active,
+    # ndm: act_toi lets the controller pulse actToi low to re-arm the EPAS torque overlay
+    "ACM_lkaActToi": mads.lat_active if act_toi is None else act_toi,
 
     "ACM_lkaLaneRecogState": 3 if mads.lka_icon_states else 0,
     "ACM_lkaSymbolState": 3 if mads.lka_icon_states else 0,

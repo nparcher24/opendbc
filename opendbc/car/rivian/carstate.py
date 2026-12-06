@@ -1,12 +1,20 @@
 import copy
 from opendbc.can import CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.interfaces import CarStateBase, V_CRUISE_MAX
 from opendbc.car.rivian.values import DBC, GEAR_MAP, RivianFlags
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.sunnypilot.car.rivian.carstate_ext import CarStateExt
 
 GearShifter = structs.CarState.GearShifter
+
+# ndm: EPAS can silently drop its torque overlay (EPAS_SystemStatus.H_CAN_EPSS_ToiActive 1->0, no fault flag) after a hard
+# driver override (HandsOnLevel 2) and only re-enables on an ACM_lkaActToi 0->1 edge. See carcontroller.py for the re-arm.
+# If ToiActive stays 0 this long while lateral is requested, raise steerFaultTemporary so the loss is loud.
+FAULT_FRAMES = int(1.0 / DT_CTRL)  # FAULT_TIME 1.0 s, measured from the drop (not from the last re-arm pulse)
+# ndm: steerFaultTemporary makes controlsd drop latActive (controlsd.py:118), which also ends the lateral request; hold the
+# fault this long so the alert is not a one-frame blip, then lateral resumes with a fresh actToi 0->1 edge (itself a re-arm).
+FAULT_HOLD_FRAMES = int(1.0 / DT_CTRL)
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -18,6 +26,13 @@ class CarState(CarStateBase, CarStateExt):
     self.acm_lka_hba_cmd: dict | None = None
     self.sccm_wheel_touch: dict | None = None
     self.vdm_adas_status: list[dict] | None = None
+
+    # ndm: EPAS torque-overlay state, read by CarController for the re-arm
+    self.toi_active = True
+    self.hands_on_level = 0
+    self.lat_requested = False  # set by CarController each frame: lateral wanted (what sets ACM_lkaActToi=1)
+    self.toi_zero_frames = 0  # consecutive frames with ToiActive==0 while lateral is requested
+    self.toi_fault_hold = 0
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -46,6 +61,23 @@ class CarState(CarStateBase, CarStateExt):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > 1.0, 5)
 
     ret.steerFaultTemporary = cp.vl["EPAS_AdasStatus"]["EPAS_EacErrorCode"] != 0
+
+    # ndm: EPAS torque overlay state (0x380 is already needed for driver torque, so no new bus load)
+    self.toi_active = cp.vl["EPAS_SystemStatus"]["H_CAN_EPSS_ToiActive"] == 1
+    self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])
+    if self.lat_requested and not self.toi_active:
+      self.toi_zero_frames += 1
+    else:
+      self.toi_zero_frames = 0
+    if self.toi_zero_frames > FAULT_FRAMES:
+      self.toi_fault_hold = FAULT_HOLD_FRAMES
+    elif self.toi_fault_hold > 0:
+      if self.toi_active and self.lat_requested:  # overlay is back
+        self.toi_fault_hold = 0
+      else:
+        self.toi_fault_hold -= 1
+    if self.toi_fault_hold > 0:
+      ret.steerFaultTemporary = True
 
     # Cruise state
     ret.cruiseState.enabled = cp_cam.vl["ACM_Status"]["ACM_FeatureStatus"] == 1
